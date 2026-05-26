@@ -91,6 +91,7 @@ startupShortcut := A_Startup "\" scriptNameNoExt ".lnk"
 
 
 OnMessage(0x200, WM_MOUSEMOVE)
+OnMessage(0x0003, WM_MOVE_SyncPanel)
 
 WM_MOUSEMOVE(wParam, lParam, msg, hwnd) {
     static lastHwnd := 0
@@ -170,6 +171,14 @@ ShowDelayedToolTip() {
 global lastSavedTerm := ""
 global notepadPath := "C:\Program Files\Notepad++\notepad++.exe"
 
+; --- Search Panel Sync Handler ---
+WM_MOVE_SyncPanel(wParam, lParam, msg, hwnd) {
+    global myGui, searchPanelGui, searchPanelVisible
+    if (hwnd != myGui.Hwnd || !searchPanelVisible || !IsObject(searchPanelGui))
+        return
+    SyncPanelPosition()
+}
+
 ; 🧠 Stores full site objects per tab
 global tabSites := Map()
 
@@ -196,14 +205,19 @@ myGui.SetFont("s14", "Segoe UI")
 
 
 
+; ☰ Panel toggle button (top-left corner — opens/closes integrated Search Explorer panel)
+global panelToggleBtn := myGui.Add("Text", "x10 y12 w30 h28 +Border +Background0x1A2744 +c0x4FC3F7 +Center", "☰")
+panelToggleBtn.SetFont("s14", "Segoe UI")
+panelToggleBtn.OnEvent("Click", ToggleSearchPanel)
+
 ; 🖼️ GUI header (clickable)
-global headerText := myGui.Add("Text", "x+300 y10 w220 h35 +Border +Background0x101010 +cGray +Center", "⚡ Website Launcher ⚡")
+global headerText := myGui.Add("Text", "x300 y10 w220 h35 +Border +Background0x101010 +cGray +Center", "⚡ Website Launcher ⚡")
 headerText.OnEvent("Click", (*) => ShowAbout())  ; ⚡ Click to open About popup
 
 SetTimer(ShowTooltipForButtons, 100)
 
 ShowTooltipForButtons() {
-    global myGui, TabCommentsBtn, exportBtn, hotkeyBtn, searchExplorerBtn, configBtn, helpBtn, guiMenuOpen
+    global myGui, TabCommentsBtn, exportBtn, hotkeyBtn, searchExplorerBtn, configBtn, helpBtn, panelToggleBtn, guiMenuOpen
     static tipShown := false
     static currentTip := ""
 
@@ -230,6 +244,7 @@ ShowTooltipForButtons() {
         }
 
         tipMap := Map(
+            panelToggleBtn.hwnd,     "Toggle Search Panel (Integrated)",
             TabCommentsBtn.hwnd,     "Edit Tab Comments",
             exportBtn.hwnd,          "Export All Tab Comments to a File",
             hotkeyBtn.hwnd,          "Edit Global Hotkeys",
@@ -438,6 +453,7 @@ ShowGUI(fromUser := false) {
         LauncherGui_SetRedraw(true)
         myGui.Show()
         guiIsVisible := true
+        ShowPanelIfActive()
         return
     }
 
@@ -459,7 +475,17 @@ ShowGUI(fromUser := false) {
         "UInt", 0x0043)  ; SWP_SHOWWINDOW(0x40) | SWP_NOMOVE(0x02) | SWP_NOSIZE(0x01)
 
     guiIsVisible := true
+    ShowPanelIfActive()
     LauncherGui_SetRedraw(true)
+}
+
+; --- Panel re-show helper (re-displays panel when main GUI becomes visible again) ---
+ShowPanelIfActive() {
+    global searchPanelGui, searchPanelVisible
+    if (searchPanelVisible && IsObject(searchPanelGui)) {
+        SyncPanelPosition()
+        try searchPanelGui.Show("NoActivate")
+    }
 }
 
 LauncherGui_SyncVisible() {
@@ -473,8 +499,11 @@ LauncherGui_OnClose(*) {
 }
 
 HideLauncherGui() {
-    global myGui, guiIsVisible
+    global myGui, guiIsVisible, searchPanelGui, searchPanelVisible
     CloseAllImagePopups()
+    ; Hide search panel along with main GUI (keep searchPanelVisible state)
+    if (searchPanelVisible && IsObject(searchPanelGui))
+        try searchPanelGui.Hide()
     if IsObject(myGui) && WinExist("ahk_id " myGui.Hwnd) {
         myGui.Hide()
         guiIsVisible := false

@@ -861,3 +861,423 @@ ExportSearchResults(*) {
     MsgBox("✅ Search results saved to:`n" path)
 }
 
+
+
+; ═══════════════════════════════════════════════════════════════════════════════
+; 📌 INTEGRATED SEARCH PANEL — Docked to left side of Main GUI
+; ═══════════════════════════════════════════════════════════════════════════════
+
+global searchPanelGui := ""
+global searchPanelVisible := false
+global panelSearchField := ""
+global panelResultsViewer := ""
+global panelMatchLabel := ""
+global panelSearchScope := ""
+global panelHistoryDD := ""
+global panelMatchMode := 0
+global panelUseFuzzyMatch := 0
+global panelShowFullContext := 0
+global panelPendingTerm := ""
+global panelGResults := []
+global PANEL_WIDTH := 420
+
+; ☰ Toggle search panel open/close
+ToggleSearchPanel(*) {
+    global searchPanelVisible
+    if searchPanelVisible
+        HideSearchPanel()
+    else
+        ShowSearchPanel()
+}
+
+; 📌 Create and show the integrated search panel
+ShowSearchPanel(*) {
+    global searchPanelGui, searchPanelVisible, myGui, panelToggleBtn
+    global panelSearchField, panelResultsViewer, panelMatchLabel
+    global panelSearchScope, panelHistoryDD
+    global panelMatchMode, panelUseFuzzyMatch, panelShowFullContext
+    global panelPendingTerm, PANEL_WIDTH, searchHistory
+
+    if searchPanelVisible
+        return
+
+    panelW := PANEL_WIDTH
+
+    ; Get main GUI position and size
+    myGui.GetPos(&gx, &gy, &gw, &gh)
+
+    ; If main GUI is too close to left edge, nudge it right
+    if (gx < panelW + 5) {
+        newGx := panelW + 10
+        myGui.Move(newGx, gy)
+        gx := newGx
+    }
+
+    if IsObject(searchPanelGui) {
+        ; Panel already created — just re-show
+        searchPanelGui.Show("x" (gx - panelW) " y" gy " w" panelW " h" gh " NoActivate")
+        searchPanelVisible := true
+        panelToggleBtn.Text := "⏴"
+        return
+    }
+
+    ; --- Create panel GUI (owned by main GUI, no caption, same background) ---
+    searchPanelGui := Gui("+Owner" myGui.Hwnd " -Caption +ToolWindow", "")
+    searchPanelGui.BackColor := "0x0B161D"
+    searchPanelGui.MarginX := 10
+    searchPanelGui.MarginY := 10
+
+    cw := panelW - 24  ; usable content width
+
+    ; 🔍 Panel header
+    searchPanelGui.SetFont("s12 bold", "Segoe UI")
+    searchPanelGui.Add("Text", "x10 y8 w" cw " h25 +Center +c0x4FC3F7 +BackgroundTrans", "🔍 Search Explorer")
+
+    ; 🔎 Search field
+    searchPanelGui.SetFont("s11 norm", "Segoe UI")
+    panelSearchField := searchPanelGui.Add("Edit", "x10 y38 w" cw " h28 +Background0x1E1E1E +cWhite")
+    panelSearchField.OnEvent("Change", (*) => SetTimer(PanelDelayedLiveSearch, -150))
+    try DllCall("uxtheme\SetWindowTheme", "Ptr", panelSearchField.Hwnd, "Str", "DarkMode_Explorer", "Ptr", 0)
+
+    ; 🕽️ Scope dropdown
+    panelSearchScope := searchPanelGui.Add("DropDownList", "x10 y+5 w" (cw // 2 - 2) " +cWhite Background0x1A1F2B", ["Site Name/URL", "Comments", "Everywhere"])
+    panelSearchScope.Choose(1)
+    panelSearchScope.OnEvent("Change", (*) => SetTimer(PanelDelayedLiveSearch, -1))
+
+    ; 🔄 History dropdown
+    panelHistoryDD := searchPanelGui.Add("DropDownList", "x+" 4 " w" (cw // 2 - 2) " r10 +cWhite Background0x1A1F2B")
+    PanelRefreshHistoryDD()
+    panelHistoryDD.OnEvent("Change", (*) => (
+        panelSearchField.Value := panelHistoryDD.Text,
+        SetTimer(PanelDelayedLiveSearch, -1)
+    ))
+
+    ; ✅ Checkboxes row
+    searchPanelGui.SetFont("s9 norm", "Segoe UI")
+    pnlChkAll := searchPanelGui.Add("CheckBox", "x10 y+8 w125 h20 +Background0x0B161D +cWhite", "Show All Matches")
+    pnlChkAll.Value := 0
+    pnlChkAll.OnEvent("Click", (*) => (panelMatchMode := pnlChkAll.Value, SetTimer(PanelDelayedLiveSearch, -1)))
+
+    pnlChkFuzzy := searchPanelGui.Add("CheckBox", "x+5 w100 h20 +Background0x0B161D +cWhite", "Fuzzy Match")
+    pnlChkFuzzy.Value := 0
+    pnlChkFuzzy.OnEvent("Click", (*) => (panelUseFuzzyMatch := pnlChkFuzzy.Value, SetTimer(PanelDelayedLiveSearch, -1)))
+
+    pnlChkCtx := searchPanelGui.Add("CheckBox", "x+5 w130 h20 +Background0x0B161D +cWhite", "Show Full Context")
+    pnlChkCtx.Value := 0
+    pnlChkCtx.OnEvent("Click", (*) => (panelShowFullContext := pnlChkCtx.Value, SetTimer(PanelDelayedLiveSearch, -1)))
+
+    ; 🔢 Match count
+    searchPanelGui.SetFont("s10 norm", "Segoe UI")
+    panelMatchLabel := searchPanelGui.Add("Text", "x10 y+6 w" cw " h20 +cWhite", "🔎 Type to begin searching...")
+
+    ; 📋 Results ListView
+    panelResultsViewer := searchPanelGui.Add("ListView", "x10 y+5 w" cw " h400 -Multi +Background0x1E1E1E +cWhite", ["Page · Tab", "Type", "Details"])
+    panelResultsViewer.SetFont("s10", "Segoe UI")
+    panelResultsViewer.OnEvent("DoubleClick", PanelResultNavigate)
+    try DllCall("uxtheme\SetWindowTheme", "Ptr", panelResultsViewer.Hwnd, "Str", "DarkMode_Explorer", "Ptr", 0)
+
+    ; Handle resize
+    searchPanelGui.OnEvent("Size", PanelOnSize)
+    searchPanelGui.OnEvent("Close", (*) => HideSearchPanel())
+
+    ; Show panel docked to left of main GUI
+    searchPanelGui.Show("x" (gx - panelW) " y" gy " w" panelW " h" gh " NoActivate")
+    searchPanelVisible := true
+    panelToggleBtn.Text := "⏴"
+}
+
+; 📌 Hide the search panel
+HideSearchPanel(*) {
+    global searchPanelGui, searchPanelVisible, panelToggleBtn
+    if (!searchPanelVisible || !IsObject(searchPanelGui))
+        return
+    try searchPanelGui.Hide()
+    searchPanelVisible := false
+    panelToggleBtn.Text := "☰"
+}
+
+; 📌 Keep panel docked to left side of main GUI
+SyncPanelPosition() {
+    global myGui, searchPanelGui, PANEL_WIDTH
+    try {
+        myGui.GetPos(&gx, &gy, &gw, &gh)
+        searchPanelGui.Move(gx - PANEL_WIDTH, gy, PANEL_WIDTH, gh)
+    }
+}
+
+; 📌 Handle panel resize (adjust ListView height)
+PanelOnSize(gui, minMax, w, h) {
+    global panelResultsViewer, panelMatchLabel
+    if (minMax = -1)
+        return
+    static listTop := 175
+    listW := w - 20
+    listH := h - listTop - 10
+    if (listW < 100)
+        listW := 100
+    if (listH < 50)
+        listH := 50
+    try {
+        panelResultsViewer.Move(10, listTop, listW, listH)
+        panelMatchLabel.Move(10, , listW)
+    }
+}
+
+; 📌 Refresh panel history dropdown
+PanelRefreshHistoryDD() {
+    global panelHistoryDD, searchHistory
+    try {
+        panelHistoryDD.Delete()
+        panelHistoryDD.Add(searchHistory)
+    }
+}
+
+; 📌 Delayed search trigger for panel
+PanelDelayedLiveSearch() {
+    global panelPendingTerm, panelSearchField
+    panelPendingTerm := Trim(StrLower(panelSearchField.Value))
+    PanelLiveSearch()
+}
+
+; 📌 Panel live search (uses same data as main Search Explorer)
+PanelLiveSearch(*) {
+    global panelSearchField, panelSearchScope, panelMatchLabel, panelResultsViewer
+    global panelMatchMode, panelUseFuzzyMatch, panelShowFullContext
+    global panelGResults, panelPendingTerm, tabSites, tabNames
+
+    panelGResults := []
+    local term := Trim(StrLower(panelSearchField.Value))
+    local scope := panelSearchScope.Text
+    local isFuzzy := panelUseFuzzyMatch
+    local maxDistance := 1
+    local showCtx := panelShowFullContext
+    local mMode := panelMatchMode
+
+    local searchStart := A_TickCount
+    panelMatchLabel.Text := "Searching..."
+
+    if (term = "") {
+        panelMatchLabel.Text := "🔎 Type to begin searching..."
+        panelResultsViewer.Delete()
+        return
+    }
+
+    if !IsObject(tabNames) || tabNames.Length = 0 {
+        panelMatchLabel.Text := "⚠️ No tabs loaded to search."
+        return
+    }
+
+    searchWords := isFuzzy ? StrSplit(RegExReplace(term, "'s$", ""), " ") : []
+    fallbackPattern := "i)\Q" term "\E"
+
+    ; Save search term (auto)
+    panelPendingTerm := term
+    SetTimer(() => PanelSaveSearchTerm(term), -500)
+
+    ; 🔍 Site Name/URL
+    if (scope = "Site Name/URL" || scope = "Everywhere") {
+        for tabName, sites in tabSites {
+            for site in sites {
+                name := StrLower(site.name)
+                url := StrLower(site.url)
+                matchFound := false
+
+                if isFuzzy {
+                    tokens := []
+                    for w in RegExMatchAll(name, "\b[\w']+\b")
+                        tokens.Push(RegExReplace(w.word, "'s$", ""))
+                    matched := 0
+                    for sw in searchWords {
+                        for token in tokens {
+                            if Levenshtein(sw, token) <= maxDistance {
+                                matched++
+                                break
+                            }
+                        }
+                    }
+                    if (matched = searchWords.Length)
+                        matchFound := true
+                    if (!matchFound) {
+                        SplitFuzzyTerm(term, &leftTerm, &rightTerm)
+                        if MatchLogic_URL(url, leftTerm, rightTerm, maxDistance)
+                            matchFound := true
+                    }
+                } else {
+                    matchFound := RegExMatch(name, fallbackPattern) || RegExMatch(url, fallbackPattern)
+                }
+
+                if matchFound {
+                    panelGResults.Push({
+                        tab: GetTabDisplayLabelFromLogicalName(tabName),
+                        type: "Name/URL",
+                        detail: site.name " | " site.url
+                    })
+                }
+            }
+        }
+    }
+
+    ; 🔍 Tab Comments
+    if (scope = "Comments" || scope = "Everywhere") {
+        Loop tabNames.Length {
+            tab := tabNames[A_Index]
+            displayTab := GetTabDisplayLabelFromIndex(A_Index)
+            file := ResolveTabCommentPath(tab)
+            if !FileExist(file)
+                continue
+            text := StrLower(FileRead(file, "UTF-8"))
+
+            if isFuzzy {
+                SplitFuzzyTerm(term, &leftTerm, &rightTerm)
+                matchPos := MatchLogic_URL(text, leftTerm, rightTerm, maxDistance)
+                urlSnippet := ""
+                if matchPos > 0 {
+                    startPos := showCtx ? Max(1, matchPos - 250) : matchPos
+                    urlSnippet := SubStr(text, startPos, 500) . "..."
+                }
+                snippets := FuzzySnippet(text, searchWords, maxDistance, showCtx, mMode, fallbackPattern)
+                if IsObject(snippets) {
+                    for snippet in snippets
+                        panelGResults.Push({ tab: displayTab, type: "Tab Comment", detail: snippet })
+                } else if (snippets != "") {
+                    panelGResults.Push({ tab: displayTab, type: "Tab Comment", detail: snippets })
+                }
+                if (urlSnippet != "")
+                    panelGResults.Push({ tab: displayTab, type: "Tab Comment", detail: urlSnippet })
+            } else {
+                pos := 1, matchCount := 0
+                while RegExMatch(text, fallbackPattern, &match, pos) {
+                    if (!mMode && matchCount > 0)
+                        break
+                    snippet := showCtx
+                        ? SubStr(text, Max(1, match.Pos - 250), 500) . "..."
+                        : SubStr(text, match.Pos, 500) . "..."
+                    panelGResults.Push({ tab: displayTab, type: "Tab Comment", detail: snippet })
+                    pos := match.Pos + StrLen(match[0])
+                    matchCount++
+                }
+            }
+        }
+    }
+
+    ; 📝 Site Comments
+    if (scope = "Comments" || scope = "Everywhere") {
+        Loop tabNames.Length {
+            tab := tabNames[A_Index]
+            displayTab := GetTabDisplayLabelFromIndex(A_Index)
+            Loop 10 {
+                idx := A_Index
+                file := ResolveSiteCommentPath(tab, idx)
+                if !FileExist(file)
+                    continue
+                text := StrLower(FileRead(file, "UTF-8"))
+
+                if isFuzzy {
+                    SplitFuzzyTerm(term, &leftTerm, &rightTerm)
+                    matchPos := MatchLogic_URL(text, leftTerm, rightTerm, maxDistance)
+                    urlSnippet := ""
+                    if matchPos > 0 {
+                        startPos := showCtx ? Max(1, matchPos - 250) : matchPos
+                        urlSnippet := SubStr(text, startPos, 500) . "..."
+                    }
+                    snippets := FuzzySnippet(text, searchWords, maxDistance, showCtx, mMode, fallbackPattern)
+                    if IsObject(snippets) {
+                        for snippet in snippets
+                            panelGResults.Push({ tab: displayTab, type: "Site" idx " Comment", detail: snippet })
+                    } else if (snippets != "") {
+                        panelGResults.Push({ tab: displayTab, type: "Site" idx " Comment", detail: snippets })
+                    }
+                    if (urlSnippet != "")
+                        panelGResults.Push({ tab: displayTab, type: "Site" idx " Comment", detail: urlSnippet })
+                } else {
+                    pos := 1, matchCount := 0
+                    while RegExMatch(text, fallbackPattern, &match, pos) {
+                        if (!mMode && matchCount > 0)
+                            break
+                        snippet := showCtx
+                            ? SubStr(text, Max(1, match.Pos - 250), 500) . "..."
+                            : SubStr(text, match.Pos, 500) . "..."
+                        panelGResults.Push({ tab: displayTab, type: "Site" idx " Comment", detail: snippet })
+                        pos := match.Pos + StrLen(match[0])
+                        matchCount++
+                    }
+                }
+            }
+        }
+    }
+
+    ; 🎯 Display Results in panel
+    panelResultsViewer.Delete()
+    for result in panelGResults
+        panelResultsViewer.Add("", result.tab, result.type, result.detail)
+
+    elapsed := (A_TickCount - searchStart) / 1000
+    panelMatchLabel.Text := "🔎 " panelGResults.Length " matches found (scope: " scope ")"
+    ToolTip "🔍 Panel search completed in " Round(elapsed, 2) "s"
+    SetTimer(() => ToolTip(), -3000)
+}
+
+; 📌 Panel save search term
+PanelSaveSearchTerm(term) {
+    global panelPendingTerm, panelSearchField, searchHistory, lastSavedTerm
+
+    current := Trim(StrLower(panelSearchField.Value))
+    if (term != panelPendingTerm || current != term)
+        return
+
+    ; Filter junk terms
+    if (StrLen(term) < 4 && !InStr(term, ".") && !InStr(term, "/")) {
+        if !RegExMatch(term, "[aeiou]")
+            return
+    }
+
+    file := "Data\SearchHistory.txt"
+    if !FileExist("Data")
+        DirCreate("Data")
+    if !FileExist(file)
+        FileAppend("", file)
+
+    existing := StrSplit(FileRead(file), "`n")
+    filtered := []
+    for line in existing {
+        cleaned := Trim(StrLower(line))
+        if (cleaned != term && cleaned != "")
+            filtered.Push(cleaned)
+    }
+    filtered.InsertAt(1, term)
+    while (filtered.Length > 200)
+        filtered.Pop()
+
+    FileDelete(file)
+    for entry in filtered
+        FileAppend(entry "`n", file)
+
+    searchHistory := filtered.Clone()
+    RefreshSearchHistoryDropdown()
+    PanelRefreshHistoryDD()
+    if (IsSet(historyListBox) && IsObject(historyListBox))
+        RefreshHistoryListBox()
+
+    panelPendingTerm := ""
+    lastSavedTerm := term
+}
+
+; 📌 Navigate to page/tab when double-clicking a panel result
+PanelResultNavigate(ctrl, info) {
+    selectedRow := ctrl.GetNext(0, "F")
+    if !selectedRow
+        return
+
+    tabLabel := ctrl.GetText(selectedRow, 1)
+
+    ; Parse "Page XX - Tab YY" format
+    if RegExMatch(tabLabel, "i)Page\s+(\d+)\s*[-–]\s*Tab\s+(\d+)", &m) {
+        pageNum := Integer(m[1])
+        localTab := Integer(m[2])
+
+        ; Navigate main GUI to the correct page and tab
+        LauncherSwitchPage(pageNum)
+        LauncherSwitchTab(localTab)
+    }
+}
+
